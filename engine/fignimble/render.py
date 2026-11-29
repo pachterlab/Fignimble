@@ -190,6 +190,17 @@ def outside_stats(files) -> list:
     return out
 
 
+def _outside_modules(dirs: set[str]) -> set[str]:
+    files = set()
+    for mod in list(sys.modules.values()):
+        f = getattr(mod, "__file__", None) or ""
+        if f and f.endswith(".py"):
+            f = os.path.abspath(f)
+            if any(f.startswith(d + os.sep) for d in dirs) and not _is_library(f):
+                files.add(f)
+    return files
+
+
 class Renderer:
     def __init__(self, project: str, cache: str | None = None):
         self.project = Path(project).resolve()
@@ -203,6 +214,7 @@ class Renderer:
         self.raster_dpi = 600                    # what panels draw their rasters at (imshow, rasterized scatters)
         self._stack: list[Path] = []             # the figure files being drawn, outermost first (fig.figure nests)
         self.used: set[Path] = set()             # the files the last render read, for an export's provenance
+        self._cached_watch_modules: set[str] = set()  # modules associated with cached panels, for watching
         # files outside the project that figures read (pictures, panel code and the modules it imports), by figure
         # file: watched like the project's own, and kept on disk so that a fresh process knows them too
         self._outside: dict[str, list[str]] = {}
@@ -241,12 +253,8 @@ class Renderer:
         files = {str(f) for f in self.used if not str(f).startswith(root)}
         dirs = {os.path.dirname(f) for f in files if f.endswith(".py")}
         if dirs:
-            for mod in list(sys.modules.values()):
-                f = getattr(mod, "__file__", None) or ""
-                if f and f.endswith(".py"):
-                    f = os.path.abspath(f)
-                    if any(f.startswith(d + os.sep) for d in dirs) and not _is_library(f):
-                        files.add(f)
+            files.update(_outside_modules(dirs))
+        files.update(self._cached_watch_modules)
         key, new = str(Path(file).resolve()), sorted(files)
         if self._outside.get(key, []) == new:
             return
@@ -276,6 +284,7 @@ class Renderer:
         file = self.resolve(file)
         self._enter()
         self._purge_modules()
+        self._cached_watch_modules.clear()
         api._FIGURES.clear()
         plt.close("all")
         runpy.run_path(str(Path(file).resolve()), run_name="__fignimble__")
@@ -303,6 +312,13 @@ class Renderer:
                     continue
                 items.append((str(p.relative_to(self.project)), st.st_mtime_ns, st.st_size))
         return _h(sorted(items), outside_stats(self.outside_files()))
+
+    def _cache_key_path(self, path) -> str:
+        path = Path(path).resolve()
+        try:
+            return str(path.relative_to(self.cache.resolve()))
+        except ValueError:
+            return str(path)
 
     # --- pieces ---
 
@@ -390,8 +406,12 @@ class Renderer:
                  round(h, 3), rc, deps, bool(collect), background, props.get("texts") or {}, props.get("colors") or {},
                  props.get("text_style") or {})
         pdf, meta = self.cache / "pieces" / f"{key}.pdf", self.cache / "pieces" / f"{key}.json"
+        external = path is not None and not path.is_relative_to(self.project)
         if pdf.exists() and meta.exists():
-            return {"pdf": str(pdf), "key": key, **json.loads(meta.read_text())}
+            cached = json.loads(meta.read_text())
+            if not external or "outsideModules" in cached:
+                self._cached_watch_modules.update(cached.get("outsideModules", []))
+                return {"pdf": str(pdf), "key": key, **cached}
         # the panel code's Python warnings (deprecations in the libraries it uses, say) are kept with the panel,
         # not printed, so they don't bury the messages that matter
         with warnings.catch_warnings(record=True) as caught:
@@ -406,13 +426,15 @@ class Renderer:
                 return {"error": _user_traceback(where)}
         said = list(dict.fromkeys(f"{w_.category.__name__}: {str(w_.message).strip().splitlines()[0]}"
                                   for w_ in caught if w_.message))
+        metadata = {"margins": margins, "entries": entries, "texts": found, "marks": marks, "warnings": said}
+        if external:
+            # Cache hits skip imports. Keep the directory's loaded modules for file watching.
+            metadata["outsideModules"] = sorted(_outside_modules({str(path.parent)}))
         _write(pdf, data)
-        meta.write_text(json.dumps({"margins": margins, "entries": entries, "texts": found, "marks": marks,
-                                    "warnings": said}))
+        meta.write_text(json.dumps(metadata))
         ekey = _h("entries", code, None if fn else props["source"], props["function"], props["args"], rc, deps)
         (self.cache / "pieces" / f"{ekey}.entries.json").write_text(json.dumps(entries))
-        return {"pdf": str(pdf), "key": key, "margins": margins, "entries": entries, "texts": found, "marks": marks,
-                "warnings": said}
+        return {"pdf": str(pdf), "key": key, **metadata}
 
     def _panel_aligned(self, props, w, h, rc, deps, collect, base, target, background=None) -> tuple[str, dict]:
         """The panel redrawn with its plot area at `target` margins (mm): (pdf, {texts, marks})."""
@@ -689,14 +711,14 @@ class Renderer:
         info = {"code": {"file": str(path), "line": 1}, "natural": [W, H], "dest": [round(v, 4) for v in dest],
                 "figure": path.stem if path.parent == self.project else None,
                 "scale": round(dest[2] / W, 4)}
-        return Piece(oid, "figure", box, _h("fig", str(out), dest), draw, meta=meta), info
+        return Piece(oid, "figure", box, _h("fig", self._cache_key_path(out), dest), draw, meta=meta), info
 
     def _raster(self, src: Path, crop, opacity: float, aspect_box: float | None, rotation: float = 0,
                 flip: str | None = None) -> tuple[str, int, int]:
         """A PNG of a raster picture cropped, mirrored and turned (and cut to `aspect_box` for "cover"):
         (path, px wide, px high)."""
         st = src.stat()
-        key = _h("img", str(src), st.st_mtime_ns, st.st_size, crop, opacity, aspect_box, rotation, flip)
+        key = _h("img", self._cache_key_path(src), st.st_mtime_ns, st.st_size, crop, opacity, aspect_box, rotation, flip)
         out = self.cache / "images" / f"{key}.png"
         from PIL import Image
         if out.exists():
@@ -733,7 +755,7 @@ class Renderer:
     def _mirrored(self, src: Path, flip: str) -> Path:
         """A PDF of a PDF or SVG picture mirrored left to right ("h") or top to bottom ("v"), still vector."""
         st = src.stat()
-        out = self.cache / "images" / f"{_h('mirror', str(src), st.st_mtime_ns, st.st_size, flip)}.pdf"
+        out = self.cache / "images" / f"{_h('mirror', self._cache_key_path(src), st.st_mtime_ns, st.st_size, flip)}.pdf"
         if not out.exists():
             r = self._doc(str(src))[0].rect
             doc = pymupdf.open()
@@ -785,7 +807,7 @@ class Renderer:
             elif fit == "cover":
                 clip = _cover_clip(clip, (h / w) if quarter else (w / h))
             st = src.stat()
-            key = _h("vec", str(src), st.st_mtime_ns, st.st_size, tuple(clip), dest, rot)
+            key = _h("vec", self._cache_key_path(src), st.st_mtime_ns, st.st_size, tuple(clip), dest, rot)
 
             def draw(page, ox, oy, clip=clip, dest=dest):
                 rect = pymupdf.Rect(ox + dest[0] * MM, oy + dest[1] * MM, ox + (dest[0] + dest[2]) * MM,
@@ -796,7 +818,7 @@ class Renderer:
             return Piece(oid, "image", box, key, draw, meta=meta)
         png, pw, ph = self._raster(src, p["crop"], p["opacity"], (w / h) if fit == "cover" else None, rot, p.get("flip"))
         dest = _contain(pw / ph, w, h) if fit == "contain" else (0, 0, w, h)
-        key = _h("ras", png, dest)
+        key = _h("ras", self._cache_key_path(png), dest)
 
         def draw(page, ox, oy, dest=dest):
             rect = pymupdf.Rect(ox + dest[0] * MM, oy + dest[1] * MM, ox + (dest[0] + dest[2]) * MM,
@@ -1077,7 +1099,8 @@ class Renderer:
             def draw(page, ox, oy, pdf=pdf, w=box[2], h=box[3], rot=rot):
                 page.show_pdf_page(pymupdf.Rect(ox, oy, ox + w * MM, oy + h * MM), self._doc(pdf), 0,
                                    keep_proportion=False, rotate=-rot)
-            pieces.append(Piece(oid, "panel", box, _h("p", pdf, rot), draw, meta={"pdf": pdf, "scale": 1.0}))
+            pieces.append(Piece(oid, "panel", box, _h("p", self._cache_key_path(pdf), rot), draw,
+                                meta={"pdf": pdf, "scale": 1.0}))
         if table_page:
             _stack_table(fig, pieces, infos)
         label_pieces, label_infos = self._labels(fig, panels, family)
@@ -1230,7 +1253,7 @@ class Renderer:
             by = dest[1] + m + h if "upper" in corner else dest[1] + dest[3] - m
         box = (min(bx, bx + bar / 2 - tw / 2), by - h, w, h)
         col = rgb(p["color"])
-        key = _h("scalebar", bar, p["thickness"], tpdf, tw, th, col, box[2:], bx - box[0])
+        key = _h("scalebar", bar, p["thickness"], self._cache_key_path(tpdf), tw, th, col, box[2:], bx - box[0])
 
         def draw(page, ox, oy):
             x0 = ox + (bx - box[0]) * MM
@@ -1357,8 +1380,10 @@ class Renderer:
         return {"file": str(out), "x": x - pad, "y": y - pad, "w": W, "h": H}
 
     def render(self, file: str, px_per_mm: float = 12.0, sprites: bool = True, thumb_px: int = 320,
-               dark: bool = False) -> dict:
-        """Run and draw a figure file: what the editor shows and edits. `dark`: its dark version."""
+               dark: bool = False, mode: str = "full", revision: int = 0) -> dict:
+        """Run and draw a figure file. Preview resolves editable geometry and sprites; full adds quality checks."""
+        if mode not in {"preview", "full"}:
+            raise ValueError(f"unknown render mode {mode}")
         self._docs.clear()
         self.dark = dark
         file = str(self.resolve(file))
@@ -1366,28 +1391,34 @@ class Renderer:
         try:
             fig = self.run_figure(file)
         except Exception:                              # noqa: BLE001
-            return {"figure": name, "file": str(Path(file).resolve()), "error": _user_traceback(Path(file).name)}
+            return {"figure": name, "file": str(Path(file).resolve()), "error": _user_traceback(Path(file).name),
+                    "quality": mode, "qualityPending": False, "revision": revision, "pxPerMM": px_per_mm,
+                    "dark": dark}
         self._stack, self.used = [Path(file).resolve()], {Path(file).resolve()}
         pieces, infos, labels = self.pieces(fig)
         self._note_outside(file)
-        doc = self.compose(fig, pieces)
-        out = self.cache / "out"
-        page = doc[0]
-        z = thumb_px / max(page.rect.width, page.rect.height)
-        thumb = out / f"{name}{'.dark' if dark else ''}.thumb.png"
-        page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False).save(str(thumb))
+        thumb = None
+        if mode == "full":
+            doc = self.compose(fig, pieces)
+            page = doc[0]
+            z = thumb_px / max(page.rect.width, page.rect.height)
+            thumb = self.cache / "out" / f"{name}{'.dark' if dark else ''}.thumb.png"
+            page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False).save(str(thumb))
         by_oid = {i["oid"]: i for i in infos + labels}
         if sprites:
             for pc in pieces:
                 if pc.oid in by_oid:
                     by_oid[pc.oid]["sprite"] = self.sprite(pc, px_per_mm)
         st, lab = fig.style, fig.labels
-        return {
+        result = {
             "figure": name,
             "file": str(Path(file).resolve()),
             "size": [fig.width, fig.height],
             "background": self.c(fig.props["background"]),
             "dark": dark,
+            "quality": mode,
+            "qualityPending": mode == "preview",
+            "revision": revision,
             "figureSite": fig.site,
             "figureProps": _jsonable(fig.props),
             "style": {"props": _jsonable(st.props), "site": st.site, "rc": _jsonable(st.rc),
@@ -1401,11 +1432,13 @@ class Renderer:
             "labels": labels,
             "guides": [{"x": g["x"], "y": g["y"], "site": g["site"]} for g in fig.guides],
             "caption": {"text": fig.caption_text, "site": fig.caption_site},
-            "warnings": self.preflight(fig, pieces, infos, labels),
-            "thumb": str(thumb),
             "pxPerMM": px_per_mm,
             "outside": self.outside_files(file),
         }
+        if mode == "full":
+            result["warnings"] = self.preflight(fig, pieces, infos, labels)
+            result["thumb"] = str(thumb)
+        return result
 
     # --- checks ---
 
@@ -1891,7 +1924,7 @@ def _reading_order(items):
 def _pdf_piece(r: Renderer, oid, kind, box, pdf, meta=None) -> Piece:
     def draw(page, ox, oy, pdf=pdf, w=box[2], h=box[3]):
         r._show_pdf(pdf, page, pymupdf.Rect(ox, oy, ox + w * MM, oy + h * MM))
-    return Piece(oid, kind, box, _h(kind, pdf, box[2], box[3]), draw, meta=meta or {})
+    return Piece(oid, kind, box, _h(kind, r._cache_key_path(pdf), box[2], box[3]), draw, meta=meta or {})
 
 
 def _dashes(dash, width):
@@ -1948,7 +1981,7 @@ def _bracket_piece(r: Renderer, oid, e, pdf, tw, th) -> Piece:
     gap = 0.4
     top = p["y"] - th - gap
     box = (min(x0, (x0 + x1) / 2 - tw / 2), top, max(x1 - x0, tw), th + gap + p["tick"])
-    key = _h("bracket", pdf, x1 - x0, p["tick"], p["width"], r.c(p["color"]), box[2:])
+    key = _h("bracket", r._cache_key_path(pdf), x1 - x0, p["tick"], p["width"], r.c(p["color"]), box[2:])
 
     def draw(page, ox, oy):
         # coordinates relative to the box's top-left

@@ -333,6 +333,22 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
             refresh()
         case "rendered":
             Task { await refreshState() }
+        case "quality_ready", "quality_failed":
+            guard let result = e["result"] as? [String: Any],
+                  let name = e["figure"] as? String,
+                  let revision = (e["revision"] as? NSNumber)?.intValue,
+                  let px = (e["pxPerMM"] as? NSNumber)?.doubleValue,
+                  let dark = e["dark"] as? Bool,
+                  let eventProject = e["project"] as? String,
+                  let project,
+                  let current = figure,
+                  current.name == name, current.revision == revision,
+                  abs(current.pxPerMM - px) < 0.0001, current.dark == dark,
+                  URL(fileURLWithPath: project).standardizedFileURL.resolvingSymlinksInPath().path
+                    == URL(fileURLWithPath: eventProject).standardizedFileURL.resolvingSymlinksInPath().path,
+                  (e["event"] as? String) != "quality_ready" || result["quality"] as? String == "full" else { return }
+            applyQuality(result, revision: revision, pxPerMM: px, dark: dark)
+            Task { await refreshState() }
         case "needs_packages":                          // a server's Python lacks the engine's packages (tunnel.py)
             remoteNeeds = e
         default: break
@@ -630,11 +646,30 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
         figure = f
         canvas.setFigure(f)
         navigator.setLayers(f, selection: canvas.selection)
-        problems.set(f.warnings)
+        problems.set(f.warnings, pending: f.qualityPending, error: f.qualityError)
         captionPane.set(f.caption, figure: f.name, table: f.isTable)
         drawer.rebuildStrip()
         inspector.update()
         hRuler.needsDisplay = true; vRuler.needsDisplay = true
+        updateStatus(for: f)
+        updateZoomLabel()
+    }
+
+    private func applyQuality(_ result: [String: Any], revision: Int, pxPerMM: Double, dark: Bool) {
+        guard let f = figure, f.revision == revision, abs(f.pxPerMM - pxPerMM) < 0.0001, f.dark == dark else { return }
+        if let warnings = result["warnings"] as? [[String: Any]] {
+            f.warnings = warnings.map {
+                Warning(level: $0["level"] as? String ?? "warning", oid: $0["oid"] as? String,
+                        message: $0["message"] as? String ?? "")
+            }
+        }
+        f.qualityPending = result["qualityPending"] as? Bool ?? false
+        f.qualityError = result["qualityError"] as? String
+        problems.set(f.warnings, pending: f.qualityPending, error: f.qualityError)
+        updateStatus(for: f)
+    }
+
+    private func updateStatus(for f: FigureData) {
         if let err = f.error {
             status.stringValue = "The figure's code doesn't run: " + (err.split(separator: "\n").last.map(String.init) ?? "")
         } else {
@@ -642,8 +677,8 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
             let where_ = (f.file as NSString).abbreviatingWithTildeInPath
             status.stringValue = where_ + "  ·  \(mm(Double(f.size.width))) × \(mm(Double(f.size.height))) mm" + (f.journal.map { "  ·  \($0["name"] as? String ?? "")" } ?? "")
                 + (n > 0 ? "  ·  \(n) preflight warning\(n == 1 ? "" : "s")" : "")
+                + (f.qualityPending ? "  ·  Updating checks" : (f.qualityError == nil ? "" : "  ·  Checks couldn't be updated"))
         }
-        updateZoomLabel()
     }
 
     /// An edit of the figure on screen: `args` for the engine's `edit` (op and its arguments).
@@ -652,6 +687,7 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
         var a = args
         a["figure"] = name
         a["pxPerMM"] = lastPx
+        a["renderMode"] = "preview"
         enqueue { [self] in
             busy(nil)
             do {
@@ -675,6 +711,7 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
             busy("Applying the code…")
             do {
                 var a: [String: Any] = ["file": path, "text": text, "pxPerMM": lastPx]
+                a["renderMode"] = "preview"
                 if let c = current { a["figure"] = c }
                 let r = try await engine.json("write_source", a)
                 if let f = r["figure"] as? [String: Any] { apply(f) }
@@ -900,7 +937,8 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
            let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let code = obj["code"] as? [String] {
             let same = obj["figure"] as? String == name && obj["project"] as? String == project
             enqueue { [self] in
-                let r = (try? await engine.json("paste", ["figure": name, "code": code, "dx": same ? 4 : 0, "dy": same ? 4 : 0, "pxPerMM": lastPx])) ?? [:]
+                let r = (try? await engine.json("paste", ["figure": name, "code": code, "dx": same ? 4 : 0, "dy": same ? 4 : 0,
+                                                            "pxPerMM": lastPx, "renderMode": "preview"])) ?? [:]
                 if let fig = r["figure"] as? [String: Any] { apply(fig) }
                 if let sel = r["select"] as? [String], !sel.isEmpty { canvas.selection = sel }
                 if r["ok"] as? Bool != true { toast(r["error"] as? String ?? "Couldn't paste", error: true) }
@@ -914,7 +952,8 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
             try? png.write(to: tmp)
             let w = min(60.0, Double(f.size.width) - 10)
             enqueue { [self] in
-                let r = (try? await engine.json("paste_image", ["figure": name, "path": tmp.path, "x": 5, "y": 5, "w": w, "pxPerMM": lastPx])) ?? [:]
+                let r = (try? await engine.json("paste_image", ["figure": name, "path": tmp.path, "x": 5, "y": 5,
+                                                                  "w": w, "pxPerMM": lastPx, "renderMode": "preview"])) ?? [:]
                 if let fig = r["figure"] as? [String: Any] { apply(fig) }
                 if let sel = r["select"] as? [String] { canvas.selection = sel }
                 if r["ok"] as? Bool != true { toast(r["error"] as? String ?? "Couldn't paste the picture", error: true) }
@@ -1011,7 +1050,8 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
     func undoTo(_ n: Int) {
         guard let name = current else { return }
         enqueue { [self] in
-            let r = (try? await engine.json("undo_to", ["n": n, "figure": name, "pxPerMM": lastPx])) ?? [:]
+            let r = (try? await engine.json("undo_to", ["n": n, "figure": name, "pxPerMM": lastPx,
+                                                            "renderMode": "preview"])) ?? [:]
             if let f = r["figure"] as? [String: Any] { apply(f) }
             if r["ok"] as? Bool != true, let e = r["error"] as? String { toast(e, error: true) }
             code.reloadIfChanged()
@@ -1132,7 +1172,8 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
         if let tv = window.firstResponder as? NSTextView, tv.isEditable { tv.undoManager?.undo(); return }
         guard let name = current ?? figures.first?["name"] as? String else { return }
         enqueue { [self] in
-            let r = (try? await engine.json("undo", ["figure": name, "pxPerMM": lastPx])) ?? [:]
+            let r = (try? await engine.json("undo", ["figure": name, "pxPerMM": lastPx,
+                                                        "renderMode": "preview"])) ?? [:]
             if let f = r["figure"] as? [String: Any] { apply(f) }
             if r["ok"] as? Bool != true, let e = r["error"] as? String { toast(e, error: true) }
             else if let l = r["label"] as? String { toast("Undid \(l)") }
@@ -1145,7 +1186,8 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
         if let tv = window.firstResponder as? NSTextView, tv.isEditable { tv.undoManager?.redo(); return }
         guard let name = current else { return }
         enqueue { [self] in
-            let r = (try? await engine.json("redo", ["figure": name, "pxPerMM": lastPx])) ?? [:]
+            let r = (try? await engine.json("redo", ["figure": name, "pxPerMM": lastPx,
+                                                        "renderMode": "preview"])) ?? [:]
             if let f = r["figure"] as? [String: Any] { apply(f) }
             if r["ok"] as? Bool != true, let e = r["error"] as? String { toast(e, error: true) }
             code.reloadIfChanged()
@@ -1310,7 +1352,8 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
             let c = CGPoint(x: f.size.width / 2 - 30, y: f.size.height / 2 - 22)
             self.enqueue { [weak self] in guard let self else { return }
                 do {
-                    let r = try await engine.json("new_panel", ["figure": name, "name": stem, "x": Double(c.x), "y": Double(c.y), "w": 60, "h": 45, "pxPerMM": lastPx])
+                    let r = try await engine.json("new_panel", ["figure": name, "name": stem, "x": Double(c.x), "y": Double(c.y),
+                                                                 "w": 60, "h": 45, "pxPerMM": lastPx, "renderMode": "preview"])
                     if let fig = r["figure"] as? [String: Any] { apply(fig) }
                     if let sel = r["select"] as? [String] { canvas.selection = sel }
                     if let file = r["file"] as? String { setDrawer(visible: true); drawer.show(.code); await refreshState(); code.open(file, line: 1) }
@@ -1375,7 +1418,10 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
         for (i, u) in urls.enumerated() {
             enqueue { [self] in
                 do {
-                    let r = try await engine.json("import_file", ["figure": name, "path": u.path, "x": Double(p.x) + Double(i) * 5, "y": Double(p.y) + Double(i) * 5, "pxPerMM": lastPx])
+                    let r = try await engine.json("import_file", ["figure": name, "path": u.path,
+                                                                    "x": Double(p.x) + Double(i) * 5,
+                                                                    "y": Double(p.y) + Double(i) * 5,
+                                                                    "pxPerMM": lastPx, "renderMode": "preview"])
                     if let fig = r["figure"] as? [String: Any] { apply(fig) }
                     if let sel = r["select"] as? [String] { canvas.selection = sel }
                     if r["ok"] as? Bool == false { toast(r["error"] as? String ?? "", error: true) }
@@ -1394,7 +1440,9 @@ final class MainController: NSObject, NSWindowDelegate, NSMenuItemValidation {
                 var a: [String: Any] = ["figure": name, "path": path, "x": x, "y": y, "w": w, "pxPerMM": lastPx]
                 if !lettered { a["label"] = NSNull() }
                 if created { a["created"] = true }
-                let r = try await engine.json("import_file", a)
+                var args = a
+                args["renderMode"] = "preview"
+                let r = try await engine.json("import_file", args)
                 if let fig = r["figure"] as? [String: Any] { apply(fig) }
                 if let sel = r["select"] as? [String] { canvas.selection = sel }
                 if r["ok"] as? Bool == false { toast(r["error"] as? String ?? "", error: true) }

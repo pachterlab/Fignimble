@@ -6,6 +6,7 @@ folder as its home.
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+from fignimble.tunnel import Tunnel
 
 ROOT = Path(__file__).resolve().parent.parent
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
@@ -78,6 +81,23 @@ def wait_for(cond, timeout=10):
             return True
         time.sleep(0.2)
     return False
+
+
+def test_remote_events_map_project_paths_to_mirror(tmp_path):
+    tunnel = object.__new__(Tunnel)
+    tunnel.R = "/server/project"
+    tunnel.L = str(tmp_path / "mirror" / "project")
+    tunnel.outbox = queue.Queue()
+    emitted = []
+    tunnel.emit = emitted.append
+    tunnel.outbox.put({"event": "quality_ready", "project": tunnel.R, "result": {
+        "file": tunnel.R + "/fig1.py", "thumb": tunnel.R + "/.fignimble/out/fig1.thumb.png"}})
+    tunnel.outbox.put(None)
+
+    tunnel.deliver()
+
+    assert emitted == [{"event": "quality_ready", "project": tunnel.L, "result": {
+        "file": tunnel.L + "/fig1.py", "thumb": tunnel.L + "/.fignimble/out/fig1.thumb.png"}}]
 
 
 def test_remote_project(tmp_path, server):

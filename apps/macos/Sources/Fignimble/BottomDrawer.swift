@@ -164,6 +164,8 @@ final class ProblemsView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     weak var main: MainController?
     private let table = NSTableView()
     private var items: [Warning] = []
+    private var pending = false
+    private var qualityError: String?
     var count: Int { items.filter { $0.level != "info" }.count }
 
     override init(frame: NSRect) {
@@ -181,13 +183,23 @@ final class ProblemsView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func set(_ w: [Warning]) { items = w; table.reloadData() }
-    func numberOfRows(in t: NSTableView) -> Int { max(items.count, 1) }
+    func set(_ w: [Warning], pending: Bool = false, error: String? = nil) {
+        items = w
+        self.pending = pending
+        qualityError = error
+        table.reloadData()
+    }
+    func numberOfRows(in t: NSTableView) -> Int { max(items.count + (pending || qualityError != nil ? 1 : 0), 1) }
     func tableView(_ t: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
         let v = NSTableCellView()
-        let (sym, tint, text): (String, NSColor, String) = items.isEmpty
+        let notice = pending || qualityError != nil
+        let (sym, tint, text): (String, NSColor, String) = notice && row == 0
+            ? ("info.circle", .secondaryLabelColor,
+               qualityError == nil ? "Quality checks pending; previous results may be out of date."
+                                   : "Quality checks couldn't be updated; previous results may be out of date.")
+            : items.isEmpty
             ? ("checkmark.circle", .systemGreen, "No problems: text sizes, picture resolutions and placement look fine.")
-            : { let w = items[row]
+            : { let w = items[row - (notice ? 1 : 0)]
                 return (w.level == "error" ? "xmark.octagon" : (w.level == "info" ? "info.circle" : "exclamationmark.triangle"),
                         w.level == "error" ? .systemRed : (w.level == "info" ? .secondaryLabelColor : .systemOrange), w.message) }()
         let i = NSImageView(image: NSImage(systemSymbolName: sym, accessibilityDescription: nil) ?? NSImage()); i.contentTintColor = tint
@@ -202,7 +214,8 @@ final class ProblemsView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
     func tableViewSelectionDidChange(_ n: Notification) {
         let r = table.selectedRow
-        guard r >= 0, r < items.count, let oid = items[r].oid else { return }
+        let index = r - (pending || qualityError != nil ? 1 : 0)
+        guard index >= 0, index < items.count, let oid = items[index].oid else { return }
         main?.select([oid.hasPrefix("L") ? (main?.figure?.element(oid)?.panelOid ?? oid) : oid])
     }
 }

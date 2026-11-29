@@ -33,7 +33,7 @@ extension MainController {
             let args: [String: Any] = ["figure": name, "rows": max(1, min(200, Int(rows.stringValue) ?? 4)),
                                        "cols": max(1, min(50, Int(cols.stringValue) ?? 3)),
                                        "x": max(0, (Double(c.x) - 20).rounded()), "y": max(0, (Double(c.y) - 10).rounded()),
-                                       "pxPerMM": self.lastPx]
+                                       "pxPerMM": self.lastPx, "renderMode": "preview"]
             self.enqueue { [weak self] in guard let self else { return }
                 do {
                     let r = try await self.engine.json("insert_table", args)
@@ -170,7 +170,7 @@ extension MainController {
                     try await self.logIn(host)
                     let r = try await self.engine.json("import_remote", ["figure": name, "host": host, "path": path,
                                                                          "x": Double(f.size.width) / 2 - 30, "y": Double(f.size.height) / 2 - 22,
-                                                                         "pxPerMM": self.lastPx])
+                                                                         "pxPerMM": self.lastPx, "renderMode": "preview"])
                     if let fig = r["figure"] as? [String: Any] { apply(fig) }
                     if let sel = r["select"] as? [String] { canvas.selection = sel }
                     if r["ok"] as? Bool == true { toast("Fetched \((path as NSString).lastPathComponent) from \(host) into panels/") }
@@ -202,7 +202,8 @@ extension MainController {
             busy("Fetching \(from)…")
             do {
                 try await self.logIn(String(from.prefix { $0 != ":" }))
-                let r = try await self.engine.json("update_remote", ["file": src, "figure": name, "pxPerMM": self.lastPx])
+                let r = try await self.engine.json("update_remote", ["file": src, "figure": name, "pxPerMM": self.lastPx,
+                                                                       "renderMode": "preview"])
                 if let fig = r["figure"] as? [String: Any] { apply(fig) }
                 if r["ok"] as? Bool == true { toast("Updated \((src as NSString).lastPathComponent) from \(from)") }
                 else { toast(r["error"] as? String ?? "Couldn't update the panel", error: true) }

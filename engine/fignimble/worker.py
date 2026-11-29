@@ -15,6 +15,11 @@ import traceback
 def main():
     out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
     sys.stdout = sys.stderr
+    try:
+        if hasattr(os, "nice"):
+            os.nice(int(os.environ.get("FIGNIMBLE_WORKER_NICE", "0")))
+    except (OSError, ValueError):
+        pass
     from .render import Renderer
     renderers: dict[tuple, Renderer] = {}
     for line in sys.stdin:
@@ -32,7 +37,8 @@ def main():
                 if r is None:
                     r = renderers[key] = Renderer(req["project"], req.get("cache"))
                 if cmd == "render":
-                    res = r.render(req["file"], px_per_mm=req.get("pxPerMM", 12.0), dark=bool(req.get("dark")))
+                    res = r.render(req["file"], px_per_mm=req.get("pxPerMM", 12.0), dark=bool(req.get("dark")),
+                                   mode=req.get("mode", "full"), revision=int(req.get("revision", 0)))
                 elif cmd == "export":
                     res = r.export(req["file"], req["path"], req.get("format"), dpi=int(req.get("dpi", 600)),
                                    dark=bool(req.get("dark")), cmyk=bool(req.get("cmyk")),

@@ -307,3 +307,31 @@ def test_provenance(project, tmp_path, capsys):
     assert cli.main(["provenance", str(tmp_path / "p.pdf"), "--project", str(project)]) == 1
     out = capsys.readouterr().out
     assert "changed  panels/expression.py" in out and "1 file differs" in out
+
+
+def test_export_provenance_omits_unused_cached_panel_import(tmp_path, monkeypatch):
+    tmp_path = tmp_path.resolve()
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    helper = tmp_path / "provenance_labels.py"
+    helper.write_text("LABEL = 'Panel A'\n")
+    panel = tmp_path / "plots.py"
+    panel.write_text("def draw_a(fig):\n    from provenance_labels import LABEL\n    fig.text(0.5, 0.5, LABEL)\n"
+                     "\ndef draw_b(fig):\n    fig.text(0.5, 0.5, 'Panel B')\n")
+    figure = project / "fig1.py"
+    setup = "fig = Figure(width=60, height=40)\n"
+    a = 'fig.panel("../plots.py", x=2, y=2, w=20, h=20, function="draw_a")\n'
+    b = 'fig.panel("../plots.py", x=25, y=2, w=20, h=20, function="draw_b")\n'
+    write(project, figure.name, setup + a + b)
+    renderer = Renderer(str(project))
+    renderer.render(str(figure), sprites=False)
+    warm = renderer.render(str(figure), sprites=False)
+    assert str(helper) in warm["outside"]
+
+    write(project, figure.name, setup + b)
+    pdf = str(tmp_path / "fig1.pdf")
+    assert renderer.export(str(figure), pdf)["ok"]
+    assert set(read_provenance(pdf)["files"]) == {figure.name, str(panel)}
+    helper.write_text("LABEL = 'Changed unused label'\n")
+    assert cli.main(["provenance", pdf, "--project", str(project)]) == 0

@@ -264,7 +264,7 @@ final class FigureData {
     let elements: [Element]
     let labels: [Element]
     let guides: [Guide]
-    let warnings: [Warning]
+    var warnings: [Warning]
     let labelStyle: [String: Any]
     let labelPreset: String?
     let style: [String: Any]
@@ -274,8 +274,11 @@ final class FigureData {
     let poster: [String: Any]?
     let error: String?
     let pxPerMM: Double
+    let revision: Int
     let background: String?
     let dark: Bool
+    var qualityPending: Bool
+    var qualityError: String?
     /// The figure's caption (fig.caption(...)): free text, not drawn on the figure.
     let caption: String
     /// The project's palette (Style(palette=...)), resolved: names (or numbers) and colors.
@@ -303,8 +306,11 @@ final class FigureData {
         poster = d["poster"] as? [String: Any]
         error = d["error"] as? String
         pxPerMM = (d["pxPerMM"] as? NSNumber)?.doubleValue ?? 12
+        revision = (d["revision"] as? NSNumber)?.intValue ?? 0
         background = d["background"] as? String
         dark = d["dark"] as? Bool ?? false
+        qualityPending = d["qualityPending"] as? Bool ?? false
+        qualityError = d["qualityError"] as? String
         caption = ((d["caption"] as? [String: Any])?["text"] as? String) ?? ""
         palette = ((d["style"] as? [String: Any])?["palette"] as? [[Any]] ?? []).compactMap { p in
             guard p.count == 2, let c = p[1] as? String else { return nil }

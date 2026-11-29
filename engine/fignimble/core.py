@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from . import remote, srcedit, tables, templates
@@ -51,8 +52,9 @@ def log(*a):
 class WorkerProc:
     """The render worker process (fignimble.worker): one request at a time, restarted if it dies or hangs."""
 
-    def __init__(self, python: str):
+    def __init__(self, python: str, nice: int = 0):
         self.python = python
+        self.nice = nice
         self.proc: subprocess.Popen | None = None
         self.lines: queue.Queue = queue.Queue()
         self.lock = threading.Lock()
@@ -60,7 +62,8 @@ class WorkerProc:
 
     def _start(self):
         env = dict(os.environ, PYTHONPATH=ENGINE_ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""),
-                   PYTHONUNBUFFERED="1", MPLBACKEND="Agg", PYTHONDONTWRITEBYTECODE="1")
+                   PYTHONUNBUFFERED="1", MPLBACKEND="Agg", PYTHONDONTWRITEBYTECODE="1",
+                   FIGNIMBLE_WORKER_NICE=str(self.nice))
         self.proc = subprocess.Popen([self.python, "-u", "-m", "fignimble.worker"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=sys.stderr, env=env, text=True, bufsize=1)
         self.lines = queue.Queue()
@@ -103,9 +106,13 @@ class WorkerProc:
                 return msg["result"]
 
     def kill(self):
-        if self.proc and self.proc.poll() is None:
-            self.proc.kill()
-        self.proc = None
+        proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
     def close(self):
         if self.proc and self.proc.poll() is None:
@@ -192,18 +199,33 @@ class Plan:
 
 
 class Session:
+    quality_debounce = 0.35
+
     def __init__(self, project: str, python: str | None = None):
         self.project = Path(project).resolve()
         if not self.project.is_dir():
             raise FileNotFoundError(f"no folder {self.project}")
         self.cache = self.project / ".fignimble"
         self.cache.mkdir(exist_ok=True)
-        self.worker = WorkerProc(python or sys.executable)
+        python = python or sys.executable
+        self.worker = WorkerProc(python)
+        self.deferred_worker = WorkerProc(python, nice=10)
         self.history: list[dict] = []
         self.redo: list[dict] = []
         self.renders: dict[str, tuple] = {}            # figure -> (fingerprint, pxPerMM, result)
+        self.preview_renders: dict[str, tuple] = {}    # figure -> (fingerprint, pxPerMM, result)
         self.render_lock = threading.Lock()
         self.edit_lock = threading.RLock()
+        self._revision = 0
+        self._render_px = 12.0
+        self._deferred_condition = threading.Condition()
+        self._deferred_pending: dict | None = None
+        self._deferred_background: dict[str, dict] = {}
+        self._deferred_active: dict | None = None
+        self._deferred_cache_dirs: dict[str, Path] = {}
+        self._deferred_root = self.cache / "deferred" / uuid.uuid4().hex
+        self._quality_errors: dict[str, tuple[int, str]] = {}
+        self._background_errors: dict[str, tuple[str, int, float, bool]] = {}
         self.on_event = None
         self.closed = False
         self.current: str | None = None
@@ -213,12 +235,24 @@ class Session:
         self.outside: dict[str, list[str]] = {}
         self._sig = self.fingerprint()
         self.agent_files = templates.write_agent_files(self.project)
+        self._deferred_thread = threading.Thread(target=self._deferred_loop, daemon=True)
+        self._deferred_thread.start()
         threading.Thread(target=self._watch, daemon=True).start()
 
     def close(self):
-        self.closed = True
-        templates.remove_agent_files(self.project, self.agent_files)
+        with self._deferred_condition:
+            self.closed = True
+            self._deferred_pending = None
+            self._deferred_background.clear()
+            self._deferred_condition.notify_all()
+        self.deferred_worker.close()
+        self._deferred_thread.join(timeout=3)
+        if self._deferred_thread.is_alive():
+            self.deferred_worker.kill()
+            self._deferred_thread.join(timeout=1)
         self.worker.close()
+        templates.remove_agent_files(self.project, self.agent_files)
+        shutil.rmtree(self._deferred_root, ignore_errors=True)
 
     def emit(self, ev: dict):
         if self.on_event:
@@ -273,93 +307,369 @@ class Session:
                 out.append(str(rel))
         return out
 
+    def _advance_revision(self, sig: str):
+        self._sig = sig
+        self._revision += 1
+        self.preview_renders.clear()
+        self._quality_errors.clear()
+        self._background_errors.clear()
+        with self._deferred_condition:
+            self._deferred_pending = None
+            self._deferred_background.clear()
+            self._deferred_condition.notify_all()
+
+    def _signature_changed(self, sig: str):
+        if sig == self._sig:
+            return False
+        self._advance_revision(sig)
+        return True
+
     def _watch(self):
         """Notice edits made outside the editor (an agent, a text editor) and re-render."""
         last_bg = 0.0
         while not self.closed:
             time.sleep(0.8)
             try:
-                sig = self.fingerprint()
+                with self.edit_lock:
+                    changed = self._signature_changed(self.fingerprint())
             except Exception:                            # noqa: BLE001
                 continue
-            if sig != self._sig:
-                self._sig = sig
+            if changed:
                 self.emit({"event": "changed"})
             elif time.time() - last_bg > 1.5:
                 last_bg = time.time()
                 self._render_background()
 
     def _render_background(self):
-        """Keep the other figures' thumbnails current while nothing else happens."""
-        for f in self.figures():
-            if self.closed or f["name"] == self.current:
-                continue
-            got = self.renders.get(f["name"])
-            if got and got[0] == self._sig:
-                continue
-            if self.render_lock.locked():
+        """Keep other figures' thumbnails current without occupying the foreground renderer."""
+        changed = False
+        with self.edit_lock:
+            with self._deferred_condition:
+                busy = (self._deferred_pending is not None or self._deferred_active is not None
+                        or bool(self._deferred_background))
+            if self.closed or busy:
                 return
-            try:
-                self.render(f["name"], (got[1] if got else 4.0))
-                self.emit({"event": "rendered", "figure": f["name"]})
-            except Exception as exc:                      # noqa: BLE001
-                log("background render", f["name"], exc)
-            return
+            sig = self.fingerprint()
+            changed = self._signature_changed(sig)
+            if not changed:
+                for f in self.figures():
+                    name = f["name"]
+                    if name == self.current:
+                        continue
+                    got = self.renders.get(name)
+                    px = got[1] if got else 4.0
+                    r = got[2] if got else {}
+                    if self._background_errors.get(name) == (self._sig, self._revision, px, self.dark):
+                        continue
+                    if (got and got[0] == self._sig and r.get("revision") == self._revision
+                            and r.get("dark", False) == self.dark):
+                        continue
+                    self._schedule_full(name, px, self.dark, self._revision, self._sig, "background", 0)
+                    break
+        if changed:
+            self.emit({"event": "changed"})
 
     # --- rendering ---
 
-    def render(self, name: str, px: float | None = None, force: bool = False, dark: bool | None = None) -> dict:
-        """A figure's render, from the cache when nothing changed. `dark`: its dark version (default: the version
-        the editor shows)."""
+    @staticmethod
+    def _render_matches(got, sig, px, revision, dark, quality):
+        return bool(got and got[0] == sig and got[1] == px and got[2].get("revision") == revision
+                    and got[2].get("dark", False) == dark and got[2].get("quality") == quality)
+
+    def _pending_for(self, name: str, revision: int) -> bool:
+        with self._deferred_condition:
+            pending, active = self._deferred_pending, self._deferred_active
+            queued = self._deferred_background.get(name)
+        if pending and pending["name"] == name and pending["revision"] == revision:
+            return True
+        if queued and queued["revision"] == revision:
+            return True
+        if active and active["name"] == name and active["revision"] == revision:
+            got = self.renders.get(name)
+            if self._render_matches(got, active["signature"], active["px"], revision, active["dark"], "full"):
+                return False
+            error = self._quality_errors.get(name)
+            if error and error[0] == revision:
+                return False
+            return True
+        return False
+
+    def render(self, name: str, px: float | None = None, force: bool = False, dark: bool | None = None,
+               mode: str = "full", schedule: bool = False) -> dict:
+        """Render a figure at a resolution and quality mode; existing callers request full quality by default."""
+        if mode not in {"preview", "full"}:
+            raise ValueError(f"unknown render mode {mode}")
         px = float(px or 12.0)
         dark = self.dark if dark is None else bool(dark)
-        with self.render_lock:
-            sig = self.fingerprint()
-            got = self.renders.get(name)
-            if got and not force and got[0] == sig and got[1] == px and got[2].get("dark", False) == dark:
-                return got[2]
-            res = self.worker.request({"cmd": "render", "project": str(self.project), "cache": str(self.cache),
-                                       "file": self.figure_file(name), "pxPerMM": px, "dark": dark})
-            outside = list(res.get("outside") or []) if not res.get("error") else self.outside.get(name, [])
-            if outside != self.outside.get(name, []):
-                # the files watched outside the project changed: they join the signature, without that change
-                # itself counting as an edit (unless something else changed while the figure was drawn)
-                if outside:
-                    self.outside[name] = outside
+        with self.edit_lock:
+            self._signature_changed(self.fingerprint())
+            sig, revision = self._sig, self._revision
+            with self.render_lock:
+                full = self.renders.get(name)
+                preview = self.preview_renders.get(name)
+                if not force and self._render_matches(full, sig, px, revision, dark, "full"):
+                    return full[2]
+                if mode == "preview" and not force and self._render_matches(preview, sig, px, revision, dark, "preview"):
+                    res = preview[2]
                 else:
-                    self.outside.pop(name, None)
-                new = self.fingerprint()
-                if self._sig == sig:
-                    self._sig = new
-                sig = new
-            self.renders[name] = (sig, px, res)
+                    res = self.worker.request({"cmd": "render", "project": str(self.project), "cache": str(self.cache),
+                                               "file": self.figure_file(name), "pxPerMM": px, "dark": dark,
+                                               "mode": mode, "revision": revision})
+                    outside = list(res.get("outside") or []) if not res.get("error") else self.outside.get(name, [])
+                    if outside != self.outside.get(name, []):
+                        if outside:
+                            self.outside[name] = outside
+                        else:
+                            self.outside.pop(name, None)
+                        self._signature_changed(self.fingerprint())
+                    sig, revision = self._sig, self._revision
+                    res.update({"quality": mode, "qualityPending": mode == "preview" and not res.get("error"),
+                                "revision": revision, "pxPerMM": px, "dark": dark})
+                    if mode == "preview":
+                        full = self.renders.get(name)
+                        previous = full[2] if full else {}
+                        res["warnings"] = previous.get("warnings", [])
+                        res["qualityRevision"] = previous.get("revision")
+                        if previous.get("thumb"):
+                            res["thumb"] = previous["thumb"]
+                        self.preview_renders[name] = (sig, px, res)
+                    else:
+                        self.renders[name] = (sig, px, res)
+                        self._quality_errors.pop(name, None)
+            if mode == "preview" and schedule and not res.get("error"):
+                self._schedule_full(name, px, dark, revision, sig, "quality", self.quality_debounce)
+                res["qualityPending"] = True
+                res.pop("qualityError", None)
             return res
 
-    def restart_renderer(self):
-        """After packages were installed: a fresh worker that can import them, and every figure rendered again."""
+    def _set_render_target(self, name: str | None, px: float | None):
+        if name:
+            self.current = name
+            self._render_px = float(px or 12.0)
+
+    def _schedule_full(self, name: str, px: float, dark: bool, revision: int, sig: str,
+                       purpose: str, delay: float):
+        self._quality_errors.pop(name, None)
+        job = {"name": name, "px": px, "dark": dark, "revision": revision, "signature": sig,
+               "purpose": purpose, "due": time.monotonic() + delay}
+        with self._deferred_condition:
+            pending = self._deferred_pending
+            if purpose == "quality":
+                if pending and pending["purpose"] == "background" and pending["name"] != name:
+                    self._deferred_background[pending["name"]] = pending
+                self._deferred_background.pop(name, None)
+                self._deferred_pending = job
+            elif pending is None or (pending["purpose"] == "background" and pending["name"] == name):
+                self._deferred_pending = job
+            elif pending["purpose"] == "quality" and pending["name"] == name:
+                pass
+            else:
+                self._deferred_background[name] = job
+            self._deferred_condition.notify_all()
+
+    def _job_is_current(self, job: dict) -> bool:
+        with self.edit_lock:
+            if self.closed or self._revision != job["revision"] or self._sig != job["signature"]:
+                return False
+            try:
+                sig = self.fingerprint()
+            except OSError:
+                return False
+            if sig != job["signature"]:
+                return False
+            if job["purpose"] == "quality":
+                return (self.current == job["name"] and self.dark == job["dark"]
+                        and self._render_px == job["px"])
+            return self.current != job["name"] and self.dark == job["dark"]
+
+    @staticmethod
+    def _link_or_copy(src, dst):
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+        return dst
+
+    @staticmethod
+    def _snapshot_cache_file(src, dst):
+        if Path(src).suffix == ".json":
+            return shutil.copy2(src, dst)
+        return Session._link_or_copy(src, dst)
+
+    def _snapshot_cache(self, job: dict) -> Path:
+        cache = self._deferred_root / uuid.uuid4().hex
+        cache.mkdir(parents=True)
         with self.render_lock:
-            with self.worker.lock:
-                self.worker.kill()
+            outside = self.cache / "outside.json"
+            if outside.is_file():
+                shutil.copy2(outside, cache / outside.name)
+            for directory in ("pieces", "sprites", "images"):
+                source = self.cache / directory
+                if source.is_dir():
+                    shutil.copytree(source, cache / directory, copy_function=self._snapshot_cache_file)
+        return cache
+
+    def _deferred_loop(self):
+        while True:
+            with self._deferred_condition:
+                while not self.closed and self._deferred_pending is None and not self._deferred_background:
+                    self._deferred_condition.wait()
+                if self.closed:
+                    return
+                if self._deferred_pending is None:
+                    _, self._deferred_pending = self._deferred_background.popitem()
+                job = self._deferred_pending
+                remaining = job["due"] - time.monotonic()
+                if remaining > 0:
+                    self._deferred_condition.wait(remaining)
+                    continue
+                self._deferred_pending = None
+                self._deferred_active = job
+            cache = None
+            accepted = False
+            try:
+                if self._job_is_current(job):
+                    cache = self._snapshot_cache(job)
+                    if self._job_is_current(job):
+                        result = self.deferred_worker.request({"cmd": "render", "project": str(self.project),
+                                                               "cache": str(cache),
+                                                               "file": self.figure_file(job["name"]),
+                                                               "pxPerMM": job["px"], "dark": job["dark"],
+                                                               "mode": "full", "revision": job["revision"]},
+                                                              timeout=600)
+                        accepted = self._finish_deferred(job, result, cache)
+            except Exception as exc:                      # noqa: BLE001
+                self._fail_deferred(job, str(exc))
+                log("deferred render", job["name"], exc)
+            finally:
+                self.deferred_worker.kill()
+                if cache and not accepted:
+                    shutil.rmtree(cache, ignore_errors=True)
+                with self._deferred_condition:
+                    if self._deferred_active is job:
+                        self._deferred_active = None
+                    self._deferred_condition.notify_all()
+
+    def _finish_deferred(self, job: dict, result: dict, cache: Path) -> bool:
+        with self.edit_lock:
+            if not self._job_is_current(job):
+                return False
+            if result.get("error"):
+                self._fail_deferred(job, result["error"])
+                return False
+            outside = list(result.get("outside") or [])
+            if outside != self.outside.get(job["name"], []):
+                if outside:
+                    self.outside[job["name"]] = outside
+                else:
+                    self.outside.pop(job["name"], None)
+                self._signature_changed(self.fingerprint())
+                job["signature"], job["revision"] = self._sig, self._revision
+                if not self._job_is_current(job):
+                    return False
+            result.update({"quality": "full", "qualityPending": False, "revision": job["revision"],
+                           "pxPerMM": job["px"], "dark": job["dark"]})
+            with self.render_lock:
+                for item in result.get("elements", []) + result.get("labels", []):
+                    sprite = item.get("sprite")
+                    if sprite:
+                        source = Path(sprite["file"])
+                        target = self.cache / "sprites" / source.name
+                        if not target.exists() and source.exists():
+                            self._link_or_copy(source, target)
+                        if target.exists():
+                            sprite["file"] = str(target)
+                thumbnail = result.get("thumb")
+                if thumbnail:
+                    source = Path(thumbnail)
+                    target = self.cache / "out" / source.name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if source != target:
+                        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+                        try:
+                            shutil.copy2(source, tmp)
+                            os.replace(tmp, target)
+                        finally:
+                            tmp.unlink(missing_ok=True)
+                    result["thumb"] = str(target)
+            old_cache = self._deferred_cache_dirs.get(job["name"])
+            self.renders[job["name"]] = (job["signature"], job["px"], result)
+            self._quality_errors.pop(job["name"], None)
+            self._background_errors.pop(job["name"], None)
+            self._deferred_cache_dirs[job["name"]] = cache
+            if old_cache and old_cache != cache:
+                shutil.rmtree(old_cache, ignore_errors=True)
+        if job["purpose"] == "quality":
+            self.emit({"event": "quality_ready", "project": str(self.project), "figure": job["name"],
+                       "revision": job["revision"], "pxPerMM": job["px"], "dark": job["dark"],
+                       "result": result})
+        else:
+            self.emit({"event": "rendered", "figure": job["name"]})
+        return True
+
+    def _fail_deferred(self, job: dict, error: str):
+        with self.edit_lock:
+            if not self._job_is_current(job):
+                return
+            if job["purpose"] == "background":
+                self._background_errors[job["name"]] = (job["signature"], job["revision"], job["px"], job["dark"])
+                return
+            self._quality_errors[job["name"]] = (job["revision"], error)
+            preview = self.preview_renders.get(job["name"])
+            if preview and preview[2].get("revision") == job["revision"]:
+                preview[2]["qualityPending"] = False
+                preview[2]["qualityError"] = "Quality checks couldn't be updated."
+                result = dict(preview[2])
+            else:
+                result = {}
+            result["qualityPending"] = False
+            result["qualityError"] = "Quality checks couldn't be updated."
+        self.emit({"event": "quality_failed", "project": str(self.project), "figure": job["name"],
+                   "revision": job["revision"], "pxPerMM": job["px"], "dark": job["dark"],
+                   "result": result})
+
+    def restart_renderer(self):
+        """After packages were installed: fresh workers that can import them, and figures rendered again."""
+        with self.edit_lock:
+            with self.render_lock:
+                with self.worker.lock:
+                    self.worker.kill()
+            with self.deferred_worker.lock:
+                self.deferred_worker.kill()
             self.renders.clear()
+            self.preview_renders.clear()
+            self._revision += 1
+            with self._deferred_condition:
+                self._deferred_pending = None
+                self._deferred_background.clear()
+                self._quality_errors.clear()
+                self._deferred_condition.notify_all()
 
     def api_state(self) -> dict:
-        figs = []
-        for f in self.figures():
-            got = self.renders.get(f["name"])
-            r = got[2] if got else {}
-            figs.append({**f, "thumb": r.get("thumb"), "error": r.get("error"),
-                         "warnings": len([w for w in r.get("warnings", []) if w["level"] != "info"])})
-        return {"project": str(self.project), "figures": figs, "canUndo": bool(self.history),
-                "canRedo": bool(self.redo), "undoLabel": self.history[-1]["label"] if self.history else None,
-                "redoLabel": self.redo[-1]["label"] if self.redo else None, "panels": self.panel_files(),
-                "history": [e["label"] for e in self.history], "future": [e["label"] for e in reversed(self.redo)],
-                "agentFiles": self.agent_files}
+        with self.edit_lock:
+            figs = []
+            for f in self.figures():
+                got = self.renders.get(f["name"])
+                r = got[2] if got else {}
+                pending = self._pending_for(f["name"], self._revision)
+                error = self._quality_errors.get(f["name"])
+                figs.append({**f, "thumb": r.get("thumb"), "error": r.get("error"),
+                             "warnings": len([w for w in r.get("warnings", []) if w["level"] != "info"]),
+                             "qualityPending": pending,
+                             "qualityError": error[1] if error and error[0] == self._revision else None})
+            return {"project": str(self.project), "figures": figs, "canUndo": bool(self.history),
+                    "canRedo": bool(self.redo), "undoLabel": self.history[-1]["label"] if self.history else None,
+                    "redoLabel": self.redo[-1]["label"] if self.redo else None, "panels": self.panel_files(),
+                    "history": [e["label"] for e in self.history], "future": [e["label"] for e in reversed(self.redo)],
+                    "agentFiles": self.agent_files}
 
     def api_figure(self, a: dict) -> dict:
-        self.current = a["name"]
-        if "dark" in a:
-            self.dark = bool(a["dark"])
-        return self.render(a["name"], a.get("pxPerMM"))
+        with self.edit_lock:
+            self.current = a["name"]
+            if "dark" in a:
+                self.dark = bool(a["dark"])
+            self._render_px = float(a.get("pxPerMM") or 12.0)
+            return self.render(a["name"], self._render_px)
 
     # --- undo ---
 
@@ -371,7 +681,7 @@ class Session:
         if written:
             self.history.append({"label": label, "files": written})
             self.redo.clear()
-            self._sig = self.fingerprint()
+            self._advance_revision(self.fingerprint())
 
     def _restore(self, written: dict, which: int) -> dict:
         plan, clash = {}, []
@@ -403,7 +713,7 @@ class Session:
                 Path(path).unlink(missing_ok=True)
             else:
                 Path(path).write_bytes(data)
-        self._sig = self.fingerprint()
+        self._advance_revision(self.fingerprint())
         return plan
 
     def undo(self, a: dict) -> dict:
@@ -417,21 +727,26 @@ class Session:
                 return {"ok": False, "error": f"Can't undo {e['label']}: {', '.join(exc.args[0])} changed since on the "
                                               "same lines (an agent or another editor), so it was left as it is."}
             self.redo.append(e)
-            return {"ok": True, "label": e["label"], **self._after(a.get("figure"), a.get("pxPerMM"))}
+            return {"ok": True, "label": e["label"],
+                    **self._after(a.get("figure"), a.get("pxPerMM"), render_mode=a.get("renderMode", "full"))}
 
     def undo_to(self, a: dict) -> dict:
         """Undo until `n` steps of history are left (redo, the other way)."""
-        n = int(a["n"])
-        last = {}
-        while len(self.history) > n:
-            last = self.undo({"figure": None})
-            if not last.get("ok"):
-                return {**last, **self._after(a.get("figure"), a.get("pxPerMM"))}
-        while len(self.history) < n and self.redo:
-            last = self.redo_({"figure": None})
-            if not last.get("ok"):
-                return {**last, **self._after(a.get("figure"), a.get("pxPerMM"))}
-        return {"ok": True, **self._after(a.get("figure"), a.get("pxPerMM"))}
+        with self.edit_lock:
+            n = int(a["n"])
+            last = {}
+            while len(self.history) > n:
+                last = self.undo({"figure": None})
+                if not last.get("ok"):
+                    return {**last, **self._after(a.get("figure"), a.get("pxPerMM"),
+                                                   render_mode=a.get("renderMode", "full"))}
+            while len(self.history) < n and self.redo:
+                last = self.redo_({"figure": None})
+                if not last.get("ok"):
+                    return {**last, **self._after(a.get("figure"), a.get("pxPerMM"),
+                                                   render_mode=a.get("renderMode", "full"))}
+            return {"ok": True, **self._after(a.get("figure"), a.get("pxPerMM"),
+                                               render_mode=a.get("renderMode", "full"))}
 
     def redo_(self, a: dict) -> dict:
         with self.edit_lock:
@@ -443,13 +758,17 @@ class Session:
             except UndoConflict as exc:
                 return {"ok": False, "error": f"Can't redo {e['label']}: {', '.join(exc.args[0])} changed since."}
             self.history.append(e)
-            return {"ok": True, "label": e["label"], **self._after(a.get("figure"), a.get("pxPerMM"))}
+            return {"ok": True, "label": e["label"],
+                    **self._after(a.get("figure"), a.get("pxPerMM"), render_mode=a.get("renderMode", "full"))}
 
-    def _after(self, name: str | None, px=None, select_lines: dict | None = None) -> dict:
+    def _after(self, name: str | None, px=None, select_lines: dict | None = None,
+               render_mode: str = "full") -> dict:
         if not name:
             return {}
+        mode = "preview" if render_mode == "preview" else "full"
+        self._set_render_target(name, px)
         try:
-            fig = self.render(name, px)
+            fig = self.render(name, px, mode=mode, schedule=mode == "preview")
         except Exception as exc:                         # noqa: BLE001
             return {"renderError": str(exc)}
         out = {"figure": fig}
@@ -470,17 +789,20 @@ class Session:
         if not path.startswith(str(self.project) + os.sep):
             return {"ok": False, "error": "that file is not in the project"}
         with self.edit_lock:
+            render_mode = "preview" if a.get("renderMode") == "preview" else "full"
             before = Path(path).read_text(encoding="utf-8") if Path(path).exists() else ""
             if before != a["text"]:
                 self._write({path: (before, a["text"])}, f"Edit {Path(path).name}")
-            return {"ok": True, **self._after(a.get("figure"), a.get("pxPerMM"))}
+            return {"ok": True, **self._after(a.get("figure"), a.get("pxPerMM"), render_mode=render_mode)}
 
     # --- canvas edits ---
 
     def edit(self, a: dict) -> dict:
         name = a["figure"]
         with self.edit_lock:
-            data = self.render(name, a.get("pxPerMM"))
+            render_mode = "preview" if a.get("renderMode") == "preview" else "full"
+            self._set_render_target(name, a.get("pxPerMM"))
+            data = self.render(name, a.get("pxPerMM"), mode=render_mode)
             if data.get("error"):
                 return {"ok": False, "error": "the figure's code doesn't run; fix it first:\n" + data["error"]}
             plan = Plan()
@@ -495,6 +817,8 @@ class Session:
                 return {"ok": False, "error": str(exc).strip("'\"")}
             made = [Path(p) for p in plan.new_files + list(a.get("_new_files") or [])]
             if not texts:
+                if render_mode == "preview":
+                    data = self._after(name, a.get("pxPerMM"), render_mode=render_mode).get("figure", data)
                 return {"ok": True, "unchanged": True, "figure": data}
             self._write(texts, label)
             for p in made:                              # undo takes them away again, redo brings them back
@@ -508,20 +832,21 @@ class Session:
                 # a follow-up edit that needs this one rendered first (the page fitted to a table just typed
                 # into): one undo step with it
                 n = len(self.history)
-                more = self.edit({**a["then"], "figure": name, "pxPerMM": a.get("pxPerMM")})
+                more = self.edit({**a["then"], "figure": name, "pxPerMM": a.get("pxPerMM"),
+                                  "renderMode": render_mode})
                 if more.get("ok") and len(self.history) == n + 1:
                     extra = self.history.pop()
                     for path, (before, after) in extra["files"].items():
                         old = self.history[-1]["files"].get(path)
                         self.history[-1]["files"][path] = (old[0] if old else before, after)
-            res = {"ok": True, **self._after(name, a.get("pxPerMM"), lines or None)}
+            res = {"ok": True, **self._after(name, a.get("pxPerMM"), lines or None, render_mode)}
             fig = res.get("figure", {})
             if fig.get("error"):
                 # the edit broke the figure (it shouldn't): take it back
                 e = self.history.pop()
                 self._restore(e["files"], 0)
                 return {"ok": False, "error": "that edit made the figure fail, so it was undone:\n" + fig["error"],
-                        **self._after(name, a.get("pxPerMM"))}
+                        **self._after(name, a.get("pxPerMM"), render_mode=render_mode)}
             return res
 
     # helpers
@@ -1673,7 +1998,9 @@ class Session:
         a number; positions move by (dx, dy)."""
         name = a["figure"]
         with self.edit_lock:
-            data = self.render(name, a.get("pxPerMM"))
+            render_mode = "preview" if a.get("renderMode") == "preview" else "full"
+            self._set_render_target(name, a.get("pxPerMM"))
+            data = self.render(name, a.get("pxPerMM"), mode=render_mode)
             if data.get("error"):
                 return {"ok": False, "error": "the figure's code doesn't run; fix it first"}
             plan = Plan()
@@ -1731,7 +2058,7 @@ class Session:
             except (EditError, SyntaxError, KeyError, ValueError) as exc:
                 return {"ok": False, "error": str(exc)}
             self._write(texts, "Paste")
-            return {"ok": True, **self._after(name, a.get("pxPerMM"), plan.inserted)}
+            return {"ok": True, **self._after(name, a.get("pxPerMM"), plan.inserted, render_mode)}
 
     def paste_image(self, a: dict) -> dict:
         """A picture from the clipboard (PNG data in a file the app wrote): saved in images/ and placed."""
@@ -1777,7 +2104,7 @@ class Session:
             path.write_text(text, encoding="utf-8")
             self.history.append({"label": "New Figure", "files": {str(path): (None, text.encode())}})
             self.redo.clear()
-            self._sig = self.fingerprint()
+            self._advance_revision(self.fingerprint())
         return {"ok": True, "name": name}
 
     def _own_data(self, name: str, text: str) -> list[str]:
@@ -1834,7 +2161,7 @@ class Session:
                 written[str(p)] = (None, p.read_bytes())
             self.history.append({"label": "Paste " + ("Table" if is_table_source(text) else "Figure"), "files": written})
             self.redo.clear()
-            self._sig = self.fingerprint()
+            self._advance_revision(self.fingerprint())
         return {"ok": True, "name": name}
 
     def delete_figure(self, a: dict) -> dict:
@@ -1854,9 +2181,13 @@ class Session:
             self.history.append({"label": f"Delete {kind}", "files": written})
             self.redo.clear()
             self.renders.pop(name, None)
+            self.preview_renders.pop(name, None)
+            old_cache = self._deferred_cache_dirs.pop(name, None)
+            if old_cache:
+                shutil.rmtree(old_cache, ignore_errors=True)
             if self.current == name:
                 self.current = None
-            self._sig = self.fingerprint()
+            self._advance_revision(self.fingerprint())
         return {"ok": True, "usedBy": used}
 
     def new_panel(self, a: dict) -> dict:
@@ -1871,6 +2202,7 @@ class Session:
         with self.edit_lock:
             path.write_text(templates.panel_py(stem), encoding="utf-8")
             res = self.edit({"figure": a["figure"], "op": "insert", "kind": "panel", "pxPerMM": a.get("pxPerMM"),
+                             "renderMode": a.get("renderMode"),
                              "props": {"source": f"panels/{stem}.py", "x": a.get("x", 5), "y": a.get("y", 5),
                                        "w": a.get("w", 60), "h": a.get("h", 45)}})
             if res.get("ok") and self.history:
@@ -1897,6 +2229,7 @@ class Session:
         x, y = float(a.get("x", 5)), float(a.get("y", 5))
         if src.suffix.lower() in TABLE_FILES:
             return self.edit({"figure": a["figure"], "op": "insert", "kind": "table", "pxPerMM": a.get("pxPerMM"),
+                              "renderMode": a.get("renderMode"),
                               "props": {"source": str(rel), "x": x, "y": y}, "_new_files": made})
         if src.suffix == ".py" and is_figure_source(src.read_text(encoding="utf-8", errors="replace")):
             return self._place_figure(a, rel, x, y, made)
@@ -1912,12 +2245,12 @@ class Session:
             if fn != "draw":
                 props["function"] = fn
             return self.edit({"figure": a["figure"], "op": "insert", "kind": "panel", "props": props,
-                              "pxPerMM": a.get("pxPerMM"), "_new_files": made})
+                              "pxPerMM": a.get("pxPerMM"), "renderMode": a.get("renderMode"), "_new_files": made})
         props = {"source": str(rel), "x": x, "y": y, "w": float(a.get("w", 60))}
         if "label" in a:                                 # None: no panel letter (an icon)
             props["label"] = a["label"]
         return self.edit({"figure": a["figure"], "op": "insert", "kind": "image", "pxPerMM": a.get("pxPerMM"),
-                          "props": props, "_new_files": made})
+                          "props": props, "renderMode": a.get("renderMode"), "_new_files": made})
 
     def _place_figure(self, a, rel, x, y, made) -> dict:
         """Another figure of the project placed whole (fig.figure): at its own size when it fits, else as wide as
@@ -1937,7 +2270,7 @@ class Session:
         elif W > room:
             props["w"] = round(room, 1)
         return self.edit({"figure": a["figure"], "op": "insert", "kind": "figure", "props": props,
-                          "pxPerMM": a.get("pxPerMM"), "_new_files": made})
+                          "pxPerMM": a.get("pxPerMM"), "renderMode": a.get("renderMode"), "_new_files": made})
 
     # --- panels from an SSH server ---
 
@@ -1996,25 +2329,26 @@ class Session:
                     return {"ok": False, "error": f"couldn't fetch {where[0]}:{where[1]}: {exc}"}
                 text = got.read_text(encoding="utf-8", errors="replace")
         return self.write_source({"file": str(path), "text": remote.with_header(text, *where), "figure": a.get("figure"),
-                                  "pxPerMM": a.get("pxPerMM")})
+                                  "pxPerMM": a.get("pxPerMM"), "renderMode": a.get("renderMode")})
 
     def export_table(self, a: dict) -> dict:
         """A table as a file people edit: {figure, oid?, path, format?, title?} -> {ok, path}. .docx (a Word table
         in the figure's font and the table's size), .xlsx, .csv or .tsv; with its header and decimals, and, for a
         Table, its title above and its notes below. Without `oid`, the figure's only table."""
-        data = self.render(a["figure"])
-        if data.get("error"):
-            return {"ok": False, "error": "the figure's code doesn't run; fix it first"}
-        try:
-            path = tables.write_rendered(data, a["path"], a.get("format"), a.get("oid"), a.get("title"))
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        return {"ok": True, "path": path}
+        with self.edit_lock:
+            data = self.render(a["figure"])
+            if data.get("error"):
+                return {"ok": False, "error": "the figure's code doesn't run; fix it first"}
+            try:
+                path = tables.write_rendered(data, a["path"], a.get("format"), a.get("oid"), a.get("title"))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "path": path}
 
     def export_source_data(self, a: dict) -> dict:
         """The values plotted in each panel of a figure, one sheet per panel: {figure, path} -> {ok, path, sheets,
         panels}. See sourcedata.py."""
-        with self.render_lock:
+        with self.edit_lock, self.render_lock:
             res = self.worker.request({"cmd": "source_data", "project": str(self.project), "cache": str(self.cache),
                                        "file": self.figure_file(a["figure"]), "path": a["path"]}, timeout=600)
         return {"ok": True, **res}
@@ -2044,7 +2378,7 @@ class Session:
             self.history.append({"label": "New Table", "files": {str(path): (None, text.encode()),
                                                                  str(csv_path): (None, csv_path.read_bytes())}})
             self.redo.clear()
-            self._sig = self.fingerprint()
+            self._advance_revision(self.fingerprint())
         return {"ok": True, "name": name}
 
     def insert_table(self, a: dict) -> dict:
@@ -2059,6 +2393,7 @@ class Session:
         csv_path = self.project / "tables" / f"{a['figure']}_table{n}.csv"
         csv_path.write_text(tables.write_delimited([["" for _ in range(nc)] for _ in range(nr)]), encoding="utf-8")
         res = self.edit({"figure": a["figure"], "op": "insert", "kind": "table", "pxPerMM": a.get("pxPerMM"),
+                         "renderMode": a.get("renderMode"),
                          "props": {"source": f"tables/{csv_path.name}", "x": float(a.get("x", 5)),
                                    "y": float(a.get("y", 5)), "grid": True}, "_new_files": [csv_path]})
         if not res.get("ok"):
@@ -2067,18 +2402,20 @@ class Session:
 
     def export(self, a: dict) -> dict:
         fmt = (a.get("format") or Path(a["path"]).suffix.lstrip(".")).lower()
-        if fmt in ("docx", "xlsx", "csv", "tsv"):           # a table figure, as cells people can edit
-            res = self.export_table({**a, "format": fmt, "oid": a.get("oid")})
-            if not res.get("ok"):
-                raise RuntimeError(res.get("error"))
-            return {**res, "format": fmt, "resolution": {}, "warnings": []}
-        with self.render_lock:
-            return self.worker.request({"cmd": "export", "project": str(self.project), "cache": str(self.cache),
-                                        "file": self.figure_file(a["figure"]), "path": a["path"],
-                                        "format": a.get("format"), "dpi": a.get("dpi", 600),
-                                        "dark": bool(a.get("dark")), "cmyk": bool(a.get("cmyk")),
-                                        "outline": bool(a.get("outline")), "journal": a.get("journal"),
-                                        "bleed": float(a.get("bleed") or 0), "marks": bool(a.get("marks"))}, timeout=600)
+        with self.edit_lock:
+            if fmt in ("docx", "xlsx", "csv", "tsv"):       # a table figure, as cells people can edit
+                res = self.export_table({**a, "format": fmt, "oid": a.get("oid")})
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error"))
+                return {**res, "format": fmt, "resolution": {}, "warnings": []}
+            with self.render_lock:
+                return self.worker.request({"cmd": "export", "project": str(self.project), "cache": str(self.cache),
+                                            "file": self.figure_file(a["figure"]), "path": a["path"],
+                                            "format": a.get("format"), "dpi": a.get("dpi", 600),
+                                            "dark": bool(a.get("dark")), "cmyk": bool(a.get("cmyk")),
+                                            "outline": bool(a.get("outline")), "journal": a.get("journal"),
+                                            "bleed": float(a.get("bleed") or 0), "marks": bool(a.get("marks"))},
+                                           timeout=600)
 
 
 def _cell(c: str):

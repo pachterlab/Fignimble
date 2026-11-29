@@ -275,6 +275,8 @@ class Tunnel:
                 if "event" in msg:
                     if msg["event"] == "changed":
                         self.pull()
+                    if self.R:
+                        msg = _map(msg, self.R, self.L)
                     self.emit(msg)
                     continue
                 with self.lock:
