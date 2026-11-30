@@ -51,6 +51,12 @@ def _renderer(fig: Path):
 
 
 def main(argv=None):
+    if os.name == "nt":                                  # a Windows code page can't print every character (▸, µ, ≥)
+        for s in (sys.stdout, sys.stderr):
+            try:
+                s.reconfigure(errors="replace")
+            except (AttributeError, ValueError):
+                pass
     from . import __version__
     ap = argparse.ArgumentParser(prog="fignimble", description="Multi-panel figures for publication, from Python.")
     ap.add_argument("--version", action="version", version=f"fignimble {__version__}")
