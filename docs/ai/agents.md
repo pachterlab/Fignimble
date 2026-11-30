@@ -31,6 +31,46 @@ An agent can make a poster as well: ask it to "make an A0 poster from fig1 and f
 intro.md". It is told to place figures whole (`fig.figure(...)`) rather than copy their panels, so the poster keeps
 up with the paper.
 
+## Agent skills
+
+The instruction files only exist while Fignimble has the project open. The skills teach an agent the same things
+anywhere: in Terminal or VS Code, and in a folder Fignimble hasn't opened. Install them for your agent:
+
+**Claude Code** (two separate prompts):
+
+```
+/plugin marketplace add pachterlab/Fignimble
+```
+```
+/plugin install fignimble@fignimble
+```
+
+**Codex:**
+
+```bash
+codex plugin marketplace add pachterlab/Fignimble
+codex plugin add fignimble@fignimble
+```
+
+**From the `fignimble` command** (any agent):
+
+```bash
+fignimble install-skills                 # Claude Code, every project (~/.claude/skills)
+fignimble install-skills --agent codex   # Codex (~/.codex/skills)
+fignimble install-skills --dest DIR      # any other agent's skills directory
+```
+
+| Skill | What it does |
+|---|---|
+| `/fignimble` | how a project works, the rules that keep a figure draggable, and how to check it (the others build on it) |
+| `/fignimble-new-figure` | make a figure, and the project if there is none, from data and a description |
+| `/fignimble-new-table` | make a table of the paper from data or an analysis, check it, and export the Word table |
+| `/fignimble-from-notebook` | turn a notebook's or scripts' plots into panels and assemble them into a figure |
+| `/fignimble-journal` | restyle figures for a journal, fix what `fignimble check` reports, export files that meet its rules |
+| `/fignimble-poster` | make a poster that places the paper's figures whole, and export it for printing |
+
+For example: `/fignimble-poster Make an A0 poster from fig1 and fig2 with the abstract in intro.md.`
+
 ## Letting the agent see the figure
 
 ```bash
@@ -55,4 +95,5 @@ overwrites yours: Fignimble edits files line by line, the way a person would.
 - "Restyle the project for Cell: column widths, label style and minimum text size."
 - "Lay out panels a to f as a 3 by 2 grid with their legends collected at the bottom."
 - "This notebook draws twelve plots. Turn each into a panel function in `panels/`, and lay them out as figure 2."
+- "Make table 1 from `data/de.csv`: the 20 most significant genes, with fold change and adjusted p, as a Word table."
 - "Fix everything `fignimble check` reports."

@@ -14,4 +14,5 @@ for py in "${FIGNIMBLE_PYTHON:-}" "$HOME/Library/Application Support/Fignimble/p
           "${XDG_DATA_HOME:-$HOME/.local/share}/fignimble/python/bin/python" "$HERE/../.venv/bin/python" "$(command -v python3)"; do
   if [ -n "$py" ] && [ -x "$py" ]; then PY="$py"; break; fi
 done
-PYTHONPATH="$ENGINE${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m fignimble.cli "$@"
+# no __pycache__ in the app bundle, whose signature would then fail
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ENGINE${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m fignimble.cli "$@"

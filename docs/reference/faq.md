@@ -10,6 +10,14 @@ connection; its error says which step failed.
 On Windows and Linux, run the installer (`install_fignimble.ps1`, `install_fignimble.sh`) again, or choose a Python
 with those packages with **Choose a Python…**.
 
+## Fignimble says "That Python can't run Fignimble"
+
+The Python you chose has the packages but couldn't run Fignimble's engine: often it is `ipython`, a pyenv shim or
+a wrapper script rather than a `python3` itself. Fignimble forgets that choice and asks again: choose **Set Up
+Python**, or **Choose a Python…** and pick the environment's `bin/python3`. To clear a saved choice by hand, quit
+Fignimble and run `defaults delete org.pachterlab.Fignimble python` (deleting the preferences file isn't enough,
+since macOS keeps preferences cached).
+
 ## A panel shows an error instead of a plot
 
 The panel's code raised an exception. The preflight list (<kbd>⌥</kbd><kbd>⌘</kbd><kbd>P</kbd>) shows the error and
